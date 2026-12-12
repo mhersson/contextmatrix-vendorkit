@@ -1,6 +1,6 @@
 module github.com/mhersson/contextmatrix-vendorkit
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/mhersson/contextmatrix-harness v0.29.0
