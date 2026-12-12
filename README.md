@@ -81,13 +81,18 @@ with no Output. An unknown or absent terminal reason with `is_error: false` is
 
 Events are the harness kinds, in harness order. The ones that differ:
 
-- `usage`: one per API call, plus a per-model remainder at the result for
-  calls Claude Code made without streaming them. Always
-  `cost_basis: "subscription"`; never `cost_usd` and no notional cost. The
-  Result's tokens and `TotalCostUSD` come from the per-model usage
-  `model_usage_since_last_result` (a `Run` whose result lacks it falls back to
-  `modelUsage`; a `Session` turn never does), so a resumed run counts only its
-  own process.
+- `usage`: one per API call, never with `cost_usd`. Each result (once per
+  `Run`, once per `Session` turn) adds one closing frame per model that has a
+  cost or unstreamed tokens, carrying both (the tokens are usually zero).
+  Always `cost_basis: "subscription"`; `cost_usd` is Claude Code's
+  API-equivalent figure, not billed money, and the closing frames' `cost_usd`
+  sums to `Result.TotalCostUSD`. The Result's tokens and cost come from
+  `model_usage_since_last_result`, so a resumed run counts only its own
+  process. A `Run` whose result lacks it falls back to `modelUsage` and puts
+  all of `total_cost_usd` on one frame: the last model that ran when
+  `modelUsage` lists it, else the first listed model by name; without
+  `modelUsage`, a zero-token frame naming the last model that ran, else
+  `Spec.Model`. A `Session` turn never falls back.
 - `usage_limit` (`window`, `resets_at` when known): emitted before the final
   `state_change` when a usage limit stops the run or session.
 - `tool_result`: Claude Code can run a message's tool calls while its later

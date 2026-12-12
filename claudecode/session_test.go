@@ -177,6 +177,8 @@ func TestSessionTwoTurns(t *testing.T) {
 	assert.NotEqual(t, turns[0][0].Data["message_id"], turns[1][0].Data["message_id"])
 	assert.Equal(t, resultBuckets(first), sumUsage(t, turns[0]))
 	assert.Equal(t, resultBuckets(second), sumUsage(t, turns[1]))
+	assert.InDelta(t, first.TotalCostUSD, sumCost(t, turns[0]), 1e-15, "the first turn's closing frames")
+	assert.InDelta(t, second.TotalCostUSD, sumCost(t, turns[1]), 1e-15, "the second turn's closing frames")
 
 	// The second turn streams no rate_limit_event; the first turn's windows carry over.
 	for _, ev := range ofKind(turns[1], events.UsageKind) {

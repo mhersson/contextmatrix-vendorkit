@@ -40,7 +40,7 @@ type Spec struct {
 	MCPServers   []mcpbridge.ServerConfig // extra servers beside the bridge (chat: CM's MCP)
 
 	MaxTurns     int     // --max-turns; 0 = CLI default
-	MaxBudgetUSD float64 // --max-budget-usd, on notional cost; 0 = none
+	MaxBudgetUSD float64 // --max-budget-usd, on Claude Code's API-equivalent cost; 0 = none
 	Effort       string  // "" = CLI default; else a value NormalizeEffort returns unchanged (validation fails otherwise)
 
 	SessionID string // new persisted session with this UUID

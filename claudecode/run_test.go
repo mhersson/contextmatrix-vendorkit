@@ -256,8 +256,9 @@ func TestRunBasic(t *testing.T) {
 	assert.Nil(t, res.CompletionArgs)
 
 	evs := f.log.events(t)
-	assert.Equal(t, []events.Kind{events.ModelRequest, events.ModelResponse, events.UsageKind, events.StateChange}, kinds(evs))
+	assert.Equal(t, []events.Kind{events.ModelRequest, events.ModelResponse, events.UsageKind, events.UsageKind, events.StateChange}, kinds(evs))
 	assert.Equal(t, map[string]any{"stop": "done", "turns": 1.0}, evs[len(evs)-1].Data)
+	assert.InDelta(t, res.TotalCostUSD, sumCost(t, evs), 1e-15)
 
 	rec := f.recorded(t)
 	requireInvocationInvariants(t, rec.Args)
@@ -274,6 +275,28 @@ func TestRunBasic(t *testing.T) {
 
 	assert.True(t, rec.TokenSet)
 	assert.NoDirExists(t, filepath.Join(f.spec.Home, ".vendorkit", "sessions"))
+}
+
+func TestRunCostNamesSpecModelWhenNothingStreamed(t *testing.T) {
+	data := readFixture(t, "real/t1.jsonl")
+	data = dropResultKey(t, dropResultKey(t, data, "model_usage_since_last_result"), "modelUsage")
+	data = dropLines(data, `"type":"assistant"`)
+
+	path := filepath.Join(t.TempDir(), "replay.jsonl")
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+
+	f := newFakeRun(t, fakeclaude.Scenario{Replay: path})
+	f.spec.Model = "claude-opus-5-5"
+
+	res, err := Run(t.Context(), f.spec)
+	require.NoError(t, err)
+
+	usages := ofKind(f.log.events(t), events.UsageKind)
+	require.Len(t, usages, 1)
+	assert.Equal(t, "claude-opus-5-5", usages[0].Data["model"])
+	assert.Equal(t, buckets{}, usageOf(t, usages[0]))
+	assert.InDelta(t, 0.0013918200000000002, res.TotalCostUSD, 1e-15)
+	assert.InDelta(t, res.TotalCostUSD, costOf(t, usages[0]), 1e-15)
 }
 
 func TestRunTerminalStops(t *testing.T) {
