@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -149,6 +150,50 @@ func sumUsage(t *testing.T, evs []events.Event) buckets {
 	return sum
 }
 
+// costOf reports a usage event's cost_usd, 0 when the key is absent.
+func costOf(t *testing.T, ev events.Event) float64 {
+	t.Helper()
+
+	v, ok := ev.Data["cost_usd"]
+	if !ok {
+		return 0
+	}
+
+	f, ok := v.(float64)
+	require.Truef(t, ok, "cost_usd is not a number: %v", ev.Data)
+
+	return f
+}
+
+func sumCost(t *testing.T, evs []events.Event) float64 {
+	t.Helper()
+
+	var sum float64
+	for _, ev := range ofKind(evs, events.UsageKind) {
+		sum += costOf(t, ev)
+	}
+
+	return sum
+}
+
+// closingFrames returns the usage events a result emitted; callFrames returns
+// the rest, each directly after its call's model_response.
+func closingFrames(evs []events.Event) []events.Event { return usageFrames(evs, false) }
+
+func callFrames(evs []events.Event) []events.Event { return usageFrames(evs, true) }
+
+func usageFrames(evs []events.Event, perCall bool) []events.Event {
+	var out []events.Event
+
+	for i, ev := range evs {
+		if ev.Kind == events.UsageKind && (i > 0 && evs[i-1].Kind == events.ModelResponse) == perCall {
+			out = append(out, ev)
+		}
+	}
+
+	return out
+}
+
 func resultBuckets(r harness.Result) buckets {
 	return buckets{r.PromptTokens, r.CompletionTokens, r.CacheReadTokens, r.CacheCreationTokens}
 }
@@ -171,7 +216,7 @@ func TestMapperBasicRun(t *testing.T) {
 	evs, res, err := replay(t, "real/t1.jsonl", mapperOpts{Prefix: "mcp__cm__"})
 	require.NoError(t, err)
 
-	require.Equal(t, []events.Kind{events.ModelRequest, events.ModelResponse, events.UsageKind, events.StateChange}, kinds(evs))
+	require.Equal(t, []events.Kind{events.ModelRequest, events.ModelResponse, events.UsageKind, events.UsageKind, events.StateChange}, kinds(evs))
 
 	assert.Equal(t, map[string]any{"turn": 1.0, "model": "claude-haiku-5-5"}, evs[0].Data)
 
@@ -187,7 +232,11 @@ func TestMapperBasicRun(t *testing.T) {
 	assert.Equal(t, "claude-haiku-5-5", evs[2].Data["model"])
 	assert.Equal(t, "subscription", evs[2].Data["cost_basis"])
 
-	assert.Equal(t, map[string]any{"stop": "done", "turns": 1.0}, evs[3].Data)
+	assert.Equal(t, buckets{}, usageOf(t, evs[3]), "the closing frame: every call streamed its usage")
+	assert.Equal(t, "claude-haiku-5-5", evs[3].Data["model"])
+	assert.InDelta(t, res.TotalCostUSD, costOf(t, evs[3]), 1e-15)
+
+	assert.Equal(t, map[string]any{"stop": "done", "turns": 1.0}, evs[4].Data)
 
 	assert.True(t, res.Completed)
 	assert.Equal(t, "done", res.Reason)
@@ -218,15 +267,13 @@ func TestMapperOneUsagePerCall(t *testing.T) {
 	}
 
 	require.Equal(t, 2, responses, "two message ids, two calls")
-	assert.LessOrEqual(t, len(usages), responses+1, "one usage per call plus at most one remainder")
+	assert.LessOrEqual(t, len(usages), responses+1, "one usage per call plus at most one closing frame")
 
 	assert.Equal(t, buckets{4, 125, 3844, 3977}, sumUsage(t, evs))
 	assert.Equal(t, resultBuckets(res), sumUsage(t, evs))
 
 	for _, ev := range usages {
 		assert.Equal(t, "subscription", ev.Data["cost_basis"])
-		assert.NotContains(t, ev.Data, "cost_usd")
-		assert.NotContains(t, ev.Data, "notional_cost_usd")
 	}
 }
 
@@ -234,7 +281,7 @@ func TestMapperLivePartial(t *testing.T) {
 	evs, res, err := replay(t, "real/p4-partial-messages.jsonl", mapperOpts{Prefix: "mcp__cm__"})
 	require.NoError(t, err)
 
-	require.Equal(t, []events.Kind{events.ModelRequest, events.ModelResponse, events.UsageKind, events.StateChange}, kinds(evs))
+	require.Equal(t, []events.Kind{events.ModelRequest, events.ModelResponse, events.UsageKind, events.UsageKind, events.StateChange}, kinds(evs))
 	assert.Equal(t, buckets{2, 4, 11382, 6379}, usageOf(t, evs[2]))
 	assert.Equal(t, resultBuckets(res), usageOf(t, evs[2]))
 	assert.Equal(t, "end_turn", evs[1].Data["finish_reason"])
@@ -253,7 +300,7 @@ func TestMapperPartialMessages(t *testing.T) {
 		events.ModelRequest, events.ModelResponse, events.UsageKind, events.ToolCallKind,
 		events.ToolResult,
 		events.ModelRequest, events.ModelResponse, events.UsageKind,
-		events.StateChange,
+		events.UsageKind, events.StateChange,
 	}, kinds(evs))
 
 	usages := ofKind(evs, events.UsageKind)
@@ -329,7 +376,7 @@ func TestMapperCallClosesOnNextCall(t *testing.T) {
 			"stream events", dropLines(readFixture(t, "synthetic/partial.jsonl"), `"type":"user"`, `"type":"message_stop"`),
 			[]events.Kind{
 				events.ModelRequest, events.ModelResponse, events.UsageKind, events.ToolCallKind,
-				events.ModelRequest, events.ModelResponse, events.UsageKind, events.StateChange,
+				events.ModelRequest, events.ModelResponse, events.UsageKind, events.UsageKind, events.StateChange,
 			},
 			buckets{2, 120, 0, 3844},
 		},
@@ -383,7 +430,8 @@ func TestMapperResumedRunCountsOnlyThisProcess(t *testing.T) {
 
 			assert.Equal(t, buckets{20, 10, 0, 0}, resultBuckets(res), "this process's result.usage")
 			assert.Equal(t, resultBuckets(res), sumUsage(t, evs))
-			assert.Len(t, ofKind(evs, events.UsageKind), len(ofKind(evs, events.ModelResponse)), "no remainder event")
+			assert.Len(t, ofKind(evs, events.UsageKind), len(ofKind(evs, events.ModelResponse))+1, "one closing frame")
+			assert.InDelta(t, res.TotalCostUSD, sumCost(t, evs), 1e-15)
 			assert.InDelta(t, 7e-06, res.TotalCostUSD, 1e-12, "this process's model_usage_since_last_result cost")
 		})
 	}
@@ -440,6 +488,171 @@ func TestMapperRemainderPerModel(t *testing.T) {
 	assert.Equal(t, buckets{354, 137, 3844, 3977}, resultBuckets(res))
 	assert.Equal(t, resultBuckets(res), sumUsage(t, evs))
 	assert.Equal(t, "claude-sonnet-5-5", res.ModelUsed)
+}
+
+func TestMapperClosingFramesCarryTheCost(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, prefix string
+		closing            int
+		zeroTokens         bool // every call streamed its full usage
+	}{
+		{"remainder", "real/t5.jsonl", cmlocal, 1, false},
+		{"no remainder", "real/t1.jsonl", "mcp__cm__", 1, true},
+		{"two models", "synthetic/two_models.jsonl", cmlocal, 2, false},
+		{"resumed run", "probe/p6/run-b.jsonl", "mcp__cm__", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evs, res, err := replay(t, tc.path, mapperOpts{Prefix: tc.prefix})
+			require.NoError(t, err)
+
+			require.Positive(t, res.TotalCostUSD)
+			assert.InDelta(t, res.TotalCostUSD, sumCost(t, evs), 1e-15)
+
+			closing := closingFrames(evs)
+			require.Len(t, closing, tc.closing)
+
+			models := map[any]bool{}
+
+			for _, ev := range closing {
+				assert.Falsef(t, models[ev.Data["model"]], "two closing frames for %v", ev.Data["model"])
+				models[ev.Data["model"]] = true
+
+				assert.Positive(t, costOf(t, ev))
+				assert.Equal(t, "subscription", ev.Data["cost_basis"])
+
+				if tc.zeroTokens {
+					assert.Equal(t, buckets{}, usageOf(t, ev))
+				}
+			}
+
+			calls := callFrames(evs)
+			require.NotEmpty(t, calls)
+
+			for _, ev := range calls {
+				assert.NotContains(t, ev.Data, "cost_usd", "a per-call frame")
+			}
+		})
+	}
+}
+
+func TestMapperRunCostFallback(t *testing.T) {
+	noSince := func(path string) []byte {
+		return dropResultKey(t, readFixture(t, path), "model_usage_since_last_result")
+	}
+	noPerModel := func(path string) []byte {
+		return dropResultKey(t, noSince(path), "modelUsage")
+	}
+
+	for _, tc := range []struct {
+		name       string
+		data       []byte
+		opts       mapperOpts
+		wantModel  string
+		wantCost   float64
+		zeroTokens bool
+	}{
+		{"modelUsage, the model that ran", noSince("synthetic/two_models.jsonl"), mapperOpts{Prefix: cmlocal}, "claude-sonnet-5-5", 0.0175914, false},
+		{
+			"modelUsage without the model that ran, first by name",
+			rewrite(noSince("synthetic/two_models.jsonl"), `"claude-sonnet-5-5":{`, `"claude-sonnet-5-6":{`),
+			mapperOpts{Prefix: cmlocal},
+			"claude-haiku-5-5", 0.0175914, false,
+		},
+		{"modelUsage, resumed run", noSince("probe/p6/run-b.jsonl"), mapperOpts{}, "claude-haiku-5-5", 1.4e-05, false},
+		{"no per-model usage, streamed model", noPerModel("real/t1.jsonl"), mapperOpts{Model: "claude-opus-5-5"}, "claude-haiku-5-5", 0.0013918200000000002, true},
+		{
+			"no per-model usage, nothing streamed", dropLines(noPerModel("real/t1.jsonl"), `"type":"assistant"`),
+			mapperOpts{Model: "claude-opus-5-5"},
+			"claude-opus-5-5", 0.0013918200000000002, true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evs, res, err := replayData(t, tc.data, tc.opts, nil)
+			require.NoError(t, err)
+
+			assert.InDelta(t, tc.wantCost, res.TotalCostUSD, 1e-15)
+			assert.InDelta(t, res.TotalCostUSD, sumCost(t, evs), 1e-15)
+
+			var costed []events.Event
+
+			for _, ev := range ofKind(evs, events.UsageKind) {
+				if _, ok := ev.Data["cost_usd"]; ok {
+					costed = append(costed, ev)
+				}
+			}
+
+			require.Len(t, costed, 1)
+			assert.Equal(t, tc.wantModel, costed[0].Data["model"])
+			assert.InDelta(t, tc.wantCost, costOf(t, costed[0]), 1e-15)
+
+			if tc.zeroTokens {
+				assert.Equal(t, buckets{}, usageOf(t, costed[0]))
+			}
+		})
+	}
+
+	t.Run("a session never falls back", func(t *testing.T) {
+		evs, res, err := replayData(t, noSince("real/t1.jsonl"), mapperOpts{Session: true, Model: "claude-opus-5-5"}, nil)
+		require.NoError(t, err)
+
+		assert.Zero(t, res.TotalCostUSD)
+		assert.Empty(t, closingFrames(evs))
+	})
+}
+
+func TestMapperNoClosingFrameWithoutCostOrRemainder(t *testing.T) {
+	withCost := func(cost string) []byte {
+		return rewrite(readFixture(t, "real/t1.jsonl"),
+			`"costUSD":0.0013918200000000002`, `"costUSD":`+cost, `"total_cost_usd":0.0013918200000000002`, `"total_cost_usd":`+cost)
+	}
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"cost 0", withCost("0")},
+		{"negative cost", withCost("-0.5")},
+		{"negative total on the fallback", dropResultKey(t, withCost("-0.5"), "model_usage_since_last_result")},
+		{"no per-model usage, cost 0", dropResultKey(t, dropResultKey(t, withCost("0"), "model_usage_since_last_result"), "modelUsage")},
+		{"no per-model usage, negative total", dropResultKey(t, dropResultKey(t, withCost("-0.5"), "model_usage_since_last_result"), "modelUsage")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evs, res, err := replayData(t, tc.data, mapperOpts{}, nil)
+			require.NoError(t, err)
+
+			assert.Zero(t, res.TotalCostUSD)
+			assert.Equal(t, []events.Kind{events.ModelRequest, events.ModelResponse, events.UsageKind, events.StateChange}, kinds(evs))
+		})
+	}
+}
+
+func TestMapperClosingFramesPrecedeTheEnd(t *testing.T) {
+	t1 := readFixture(t, "real/t1.jsonl")
+	call := []events.Kind{events.ModelRequest, events.ModelResponse, events.UsageKind, events.UsageKind}
+
+	for _, tc := range []struct {
+		name string
+		data []byte
+		opts mapperOpts
+		tail []events.Kind
+	}{
+		{"done", t1, mapperOpts{}, []events.Kind{events.StateChange}},
+		{"error", rewrite(t1, `"is_error":false`, `"is_error":true`), mapperOpts{}, []events.Kind{events.ErrorKind, events.StateChange}},
+		{
+			"usage limit",
+			rewrite(t1, `"is_error":false`, `"is_error":true`, `"api_error_status":null`, `"api_error_status":429`, `"result":"ok"`, `"result":"You've hit your weekly limit"`),
+			mapperOpts{},
+			[]events.Kind{events.Kind("usage_limit"), events.StateChange},
+		},
+		{"session turn", t1, mapperOpts{Session: true}, []events.Kind{events.StateChange}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evs, _, _ := replayData(t, tc.data, tc.opts, nil)
+
+			assert.Equal(t, append(slices.Clone(call), tc.tail...), kinds(evs))
+			assert.Contains(t, evs[3].Data, "cost_usd", "the closing frame")
+		})
+	}
 }
 
 func TestMapperToolEvents(t *testing.T) {
@@ -754,20 +967,20 @@ func TestMapperResultDecidesOverExitError(t *testing.T) {
 
 func TestMapperErrorResult(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		data  []byte
-		calls int
+		name          string
+		data          []byte
+		calls, usages int
 	}{
 		// The auth failure's assistant message is <synthetic>: no API call.
-		{"auth failure", readFixture(t, "real/t2.jsonl"), 0},
-		{"is_error with completed", rewrite(readFixture(t, "real/t1.jsonl"), `"is_error":false`, `"is_error":true`), 1},
+		{"auth failure", readFixture(t, "real/t2.jsonl"), 0, 0},
+		{"is_error with completed", rewrite(readFixture(t, "real/t1.jsonl"), `"is_error":false`, `"is_error":true`), 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			evs, res, err := replayData(t, tc.data, mapperOpts{}, nil)
 			require.Error(t, err)
 
 			assert.Len(t, ofKind(evs, events.ModelRequest), tc.calls)
-			assert.Len(t, ofKind(evs, events.UsageKind), tc.calls)
+			assert.Len(t, ofKind(evs, events.UsageKind), tc.usages)
 
 			assert.False(t, res.Completed, "is_error wins over subtype success")
 			assert.Equal(t, "error", res.Reason)
@@ -972,8 +1185,11 @@ func TestMapperRateLimits(t *testing.T) {
 		require.NoError(t, err)
 
 		usages := ofKind(evs, events.UsageKind)
-		require.Len(t, usages, 1)
-		assert.Contains(t, usages[0].Data, "subscription")
+		require.Len(t, usages, 2, "the call and the closing frame")
+
+		for _, ev := range usages {
+			assert.Contains(t, ev.Data, "subscription")
+		}
 	})
 
 	t.Run("window without reset dropped", func(t *testing.T) {
@@ -998,7 +1214,7 @@ func TestMapperRateLimits(t *testing.T) {
 		assert.Equal(t, []string{"a_day", "seven_day"}, names)
 
 		usages := ofKind(evs, events.UsageKind)
-		require.Len(t, usages, 1)
+		require.Len(t, usages, 2, "the call and the closing frame")
 
 		sub, ok := usages[0].Data["subscription"].([]any)
 		require.True(t, ok, "usage after a rate_limit_event carries subscription")
@@ -1063,7 +1279,7 @@ func TestMapperRateLimitEvent(t *testing.T) {
 	assert.True(t, resetsAt.Equal(got[0].Windows[0].ResetsAt))
 
 	usages := ofKind(evs, events.UsageKind)
-	require.Len(t, usages, 1)
+	require.Len(t, usages, 2, "the call and the closing frame")
 
 	sub, ok := usages[0].Data["subscription"].([]any)
 	require.True(t, ok)
@@ -1539,14 +1755,9 @@ func TestMapperParallelToolCalls(t *testing.T) {
 			responses := ofKind(evs, events.ModelResponse)
 			require.Len(t, responses, 2)
 			assert.InDelta(t, len(words), responses[0].Data["tool_calls"], 0)
-			// Assistant lines carry only early output_tokens; the result adds one
-			// remainder event for the rest.
-			usages := len(responses)
-			if !tc.stream {
-				usages++
-			}
-
-			assert.Len(t, ofKind(evs, events.UsageKind), usages, "one usage event per API call")
+			// One closing frame: the cost, plus the remainder of the early
+			// output_tokens snapshots when only assistant lines carried usage.
+			assert.Len(t, ofKind(evs, events.UsageKind), len(responses)+1, "one usage event per API call, plus the closing frame")
 			assert.Equal(t, resultBuckets(res), sumUsage(t, evs))
 
 			requireValidTranscript(t, res.Messages)

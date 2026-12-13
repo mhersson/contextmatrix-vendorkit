@@ -9,10 +9,13 @@
 //   - model_request, thinking, model_response, usage, tool_call and
 //     tool_result per API call; user_input and state_change awaiting_human per
 //     Session turn; error; one state_change stop per Run or Session.
-//   - usage: one event per API call, plus one per model for calls Claude Code
-//     made without streaming them (so the events sum to the result). It
-//     carries cost_basis "subscription" and never cost_usd, because Claude
-//     Code's cost is a list-price estimate, not billed money.
+//   - usage: one event per API call, then at the result at most one closing
+//     event per model, carrying its share of cost_usd and the tokens of calls
+//     Claude Code made without streaming them (so the events sum to the
+//     result). Every usage event carries cost_basis "subscription". cost_usd
+//     is Claude Code's API-equivalent figure, not billed money: per-call
+//     events never carry it, and the closing events' cost_usd sums to
+//     Result.TotalCostUSD.
 //   - usage_limit: emitted when a subscription usage limit stops the run or
 //     session, which then fails with *UsageLimitError.
 //

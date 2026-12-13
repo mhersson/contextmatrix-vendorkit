@@ -27,7 +27,8 @@ type mapperOpts struct {
 	Prefix      string   // "mcp__cm__", stripped from bridged tool names
 	Servers     []string // Spec.MCPServers names, held to the bridge's init standard
 	Terminal    func() (string, json.RawMessage, bool)
-	Session     bool // per-turn accounting from model_usage_since_last_result
+	Session     bool   // per-turn accounting from model_usage_since_last_result
+	Model       string // Spec.Model; names the Run fallback's cost frame when no call or map names a model
 
 	SystemPrompt string // seeds a system message in Result.Messages
 	Task         string
@@ -693,7 +694,7 @@ func (m *mapper) closeCall() {
 	u := c.usage()
 	m.streamed[c.model] = m.streamed[c.model].add(u)
 	m.streamedTotal = m.streamedTotal.add(u)
-	m.emitUsage(c.model, u)
+	m.emitUsage(c.model, u, 0)
 
 	am := m.assistantMessage(content, c.tools)
 	for _, tc := range am.ToolCalls {
@@ -716,11 +717,17 @@ func (m *mapper) closeCall() {
 	}
 }
 
-func (m *mapper) emitUsage(model string, u tokenBuckets) {
+// emitUsage sets cost_usd only when costUSD > 0; per-call frames pass 0, as the
+// protocol bars cost on a subscription per-call frame.
+func (m *mapper) emitUsage(model string, u tokenBuckets, costUSD float64) {
 	data := map[string]any{
 		"prompt_tokens": u.prompt, "completion_tokens": u.completion,
 		"cache_read_tokens": u.cacheRead, "cache_creation_tokens": u.cacheCreation,
 		"model": model, "cost_basis": protocol.CostBasisSubscription,
+	}
+
+	if costUSD > 0 {
+		data["cost_usd"] = costUSD
 	}
 
 	if len(m.subscription) > 0 {
@@ -738,23 +745,52 @@ func (m *mapper) onResult(l streamLine) {
 	// modelUsage and total_cost_usd are cumulative over a resumed session (and
 	// a Session's earlier turns); this process's or turn's share is here.
 	perModel := l.ModelUsageSinceLastResult
-	for _, u := range perModel {
-		m.res.TotalCostUSD += u.CostUSD
+	fallback := perModel == nil && !m.o.Session
+
+	if fallback {
+		perModel = l.ModelUsage
 	}
 
-	if perModel == nil && !m.o.Session {
-		perModel = l.ModelUsage
-		m.res.TotalCostUSD = l.TotalCostUSD
+	models := slices.Sorted(maps.Keys(perModel))
+	costs := make(map[string]float64, len(models))
+
+	// Costs clamp at 0 where read, so the Result and the frames agree.
+	totalCost := max(l.TotalCostUSD, 0)
+
+	switch {
+	case !fallback:
+		for _, model := range models {
+			costs[model] = max(perModel[model].CostUSD, 0)
+			m.res.TotalCostUSD += costs[model]
+		}
+	case len(models) > 0:
+		// The whole total on one frame keeps the frames summing to it exactly.
+		owner := models[0]
+		if _, ok := perModel[m.res.ModelUsed]; ok {
+			owner = m.res.ModelUsed
+		}
+
+		costs[owner] = totalCost
+		m.res.TotalCostUSD = totalCost
+	case totalCost > 0:
+		m.res.TotalCostUSD = totalCost
+
+		model := m.res.ModelUsed
+		if model == "" {
+			model = m.o.Model
+		}
+
+		m.emitUsage(model, tokenBuckets{}, totalCost)
 	}
 
 	// Calls Claude Code made without streaming them (compaction, for one) show
-	// up only here; one event per model carries the difference.
-	for _, model := range slices.Sorted(maps.Keys(perModel)) {
+	// up only here; each model's closing frame carries the difference.
+	for _, model := range models {
 		u := perModel[model]
 		total := tokenBuckets{u.InputTokens, u.OutputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens}
 
-		if rest := total.remainder(m.streamed[model]); rest != (tokenBuckets{}) {
-			m.emitUsage(model, rest)
+		if rest := total.remainder(m.streamed[model]); rest != (tokenBuckets{}) || costs[model] > 0 {
+			m.emitUsage(model, rest, costs[model])
 		}
 	}
 
