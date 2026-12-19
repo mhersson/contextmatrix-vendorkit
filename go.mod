@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/mhersson/contextmatrix-harness v0.29.0
-	github.com/mhersson/contextmatrix-protocol v0.49.0
+	github.com/mhersson/contextmatrix-protocol v0.50.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/stretchr/testify v1.12.1
 )
